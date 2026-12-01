@@ -12,6 +12,34 @@ namespace Illuminate\Support\Facades {
     class DB {
         public static function transaction($callback) { return $callback(); }
     }
+    class Http {
+        public static $fixture;
+        public static $fail = false;
+        public static $calls = [];
+        private $sink;
+        public static function timeout($seconds) { return new self(); }
+        public function withOptions($options) { $this->sink = $options['sink']; return $this; }
+        public function get($url, $params = []) {
+            self::$calls[] = [$url, $params];
+            if (self::$fail) { throw new \RuntimeException('Ошибка сети'); }
+            if ($this->sink) { copy(self::$fixture, $this->sink); return new Response(null); }
+            if (str_ends_with($url, '/download')) { return new Response(['href' => 'https://example.test/price.xlsx']); }
+            return new Response(['_embedded' => ['items' => [
+                ['type' => 'file', 'name' => 'Наличие на складе Форвард СПб новый.xlsx', 'path' => '/new.xlsx'],
+                ['type' => 'file', 'name' => 'Наличие на складе Форвард СПб старый.xlsx', 'path' => '/old.xlsx'],
+            ]]]);
+        }
+    }
+    class Response {
+        private $data;
+        public function __construct($data) { $this->data = $data; }
+        public function throw() { return $this; }
+        public function json($key) {
+            $value = $this->data;
+            foreach (explode('.', $key) as $part) { $value = $value[$part] ?? null; }
+            return $value;
+        }
+    }
     class Log {
         public static $entries = [];
         public static function error($message, $context) { self::$entries[] = $context; }
@@ -55,7 +83,7 @@ namespace Lovata\Shopaholic\Models {
 namespace {
     require $argv[1] ?? __DIR__ . '/../vendor/autoload.php';
     require __DIR__ . '/../commands/ImportPrice.php';
-    function storage_path($path) { return sys_get_temp_dir() . '/' . basename($path); }
+    function storage_path($path) { return $path === 'app' ? sys_get_temp_dir() : sys_get_temp_dir() . '/' . basename($path); }
     function check($condition, $message) { if (!$condition) { throw new \RuntimeException($message); } }
     $book = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
     $sheet = $book->getActiveSheet();
@@ -83,6 +111,17 @@ namespace {
     $writer->save($path);
     check($command->handle() === 1, 'Повторный SKU должен быть ошибкой');
     check(count(\Lovata\Shopaholic\Models\Product::$items) === 1, 'Повторный SKU создал дубль');
+    check(count(\Illuminate\Support\Facades\Http::$calls) === 0, 'Локальный файл не должен скачиваться');
+    $sheet->removeRow(10);
+    $writer->save($path);
+    \Illuminate\Support\Facades\Http::$fixture = $path;
+    $command->file = null;
+    check($command->handle() === 0, 'Импорт скачанного файла не удался');
+    check(\Illuminate\Support\Facades\Http::$calls[1][1]['path'] === '/new.xlsx', 'Выбран не последний файл');
+    check(count(\Lovata\Shopaholic\Models\Product::$items) === 1, 'Скачивание создало дубль');
+    \Illuminate\Support\Facades\Http::$fail = true;
+    check($command->handle() === 1, 'При ошибке скачивания команда должна завершиться с ошибкой');
+    check(count(\Lovata\Shopaholic\Models\Product::$items) === 1, 'Ошибка скачивания изменила каталог');
     unlink($path);
     if (isset($argv[2])) {
         \Lovata\Shopaholic\Models\Product::$items = [];

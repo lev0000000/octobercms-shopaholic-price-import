@@ -2,6 +2,7 @@
 
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Lovata\Shopaholic\Models\Offer;
 use Lovata\Shopaholic\Models\Product;
@@ -15,7 +16,8 @@ class ImportPrice extends Command
 
     public function handle()
     {
-        $file = $this->argument('file') ?: storage_path('app/price.xlsx');
+        $file = $this->argument('file');
+        $temporaryFile = null;
         $counts = ['created' => 0, 'updated' => 0, 'errors' => 0];
         $lock = fopen(storage_path('app/price-import.lock'), 'c');
         if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
@@ -25,6 +27,14 @@ class ImportPrice extends Command
         }
 
         try {
+            if (!$file) {
+                $temporaryFile = tempnam(storage_path('app'), 'price-');
+                if ($temporaryFile === false) {
+                    throw new \RuntimeException('Не удалось создать временный файл');
+                }
+                $file = $temporaryFile;
+                $this->downloadPrice($file);
+            }
             if (!is_file($file) || !is_readable($file)) {
                 throw new \RuntimeException('Файл недоступен: ' . $file);
             }
@@ -108,6 +118,9 @@ class ImportPrice extends Command
             Log::error('Ошибка импорта прайса', ['error' => $e->getMessage()]);
             $this->error($e->getMessage());
         } finally {
+            if ($temporaryFile && is_file($temporaryFile)) {
+                unlink($temporaryFile);
+            }
             flock($lock, LOCK_UN);
             fclose($lock);
         }
@@ -115,4 +128,38 @@ class ImportPrice extends Command
         $this->line(sprintf('Создано: %d; обновлено: %d; ошибок: %d', $counts['created'], $counts['updated'], $counts['errors']));
         return $counts['errors'] ? 1 : 0;
     }
+    private function downloadPrice($file)
+    {
+        $publicKey = 'https://disk.360.yandex.ru/d/5ALEgAeIGi994Q';
+        $api = 'https://cloud-api.yandex.net/v1/disk/public/resources';
+        $items = Http::timeout(30)->get($api, [
+            'public_key' => $publicKey,
+            'sort' => '-modified',
+            'limit' => 1000,
+        ])->throw()->json('_embedded.items');
+        if (!is_array($items)) {
+            throw new \RuntimeException('Не удалось получить список файлов Яндекс.Диска');
+        }
+        $path = null;
+        foreach ($items as $item) {
+            if (($item['type'] ?? '') === 'file' &&
+                preg_match('/^Наличие на складе Форвард СПб.*\.xlsx$/iu', $item['name'] ?? '') &&
+                !empty($item['path'])) {
+                $path = $item['path'];
+                break;
+            }
+        }
+        if (!$path) {
+            throw new \RuntimeException('Прайс XLSX не найден в папке Яндекс.Диска');
+        }
+        $url = Http::timeout(30)->get($api . '/download', [
+            'public_key' => $publicKey,
+            'path' => $path,
+        ])->throw()->json('href');
+        if (!is_string($url) || !str_starts_with($url, 'https://')) {
+            throw new \RuntimeException('Яндекс.Диск не вернул ссылку для скачивания');
+        }
+        Http::timeout(120)->withOptions(['sink' => $file])->get($url)->throw();
+    }
+
 }
